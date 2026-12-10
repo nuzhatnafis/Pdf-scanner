@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 pdf_scan.py - static malware check for PDF files.
 
@@ -283,6 +282,8 @@ COLORS = {"LIKELY MALICIOUS": "\033[91m", "SUSPICIOUS": "\033[93m", "NO RED FLAG
 
 
 def print_report(r, verbose=False):
+    if sys.stdout is None:  # running windowless (pythonw)
+        return
     try:
         _print_report(r, verbose)
     finally:
@@ -290,7 +291,7 @@ def print_report(r, verbose=False):
 
 
 def _print_report(r, verbose=False):
-    use_color = sys.stdout.isatty() and os.name != "nt" or os.environ.get("WT_SESSION")
+    use_color = sys.stdout.isatty()
     c = COLORS.get(r.get("verdict"), "") if use_color else ""
     end = "\033[0m" if use_color else ""
     print(f"\n{os.path.basename(r['file'])}")
@@ -319,6 +320,59 @@ def _print_report(r, verbose=False):
             print("  Keywords: " + ", ".join(f"{k}={v}" for k, v in r["keywords"].items()))
 
 
+def print_summary(results):
+    """Table of every file scanned, worst first, plus totals."""
+    if sys.stdout is None:  # running windowless (pythonw)
+        return
+    use_color = sys.stdout.isatty()
+    end = "\033[0m" if use_color else ""
+    order = {"LIKELY MALICIOUS": 0, "SUSPICIOUS": 1, "NO RED FLAGS": 2}
+    rows = sorted(results, key=lambda r: (order.get(r.get("verdict"), -1),
+                                          -r.get("score", 0),
+                                          os.path.basename(r["file"]).lower()))
+
+    names = [os.path.basename(r["file"]) for r in rows]
+    width = min(max(len(n) for n in names + ["File"]), 50)
+
+    def short(n):
+        return n if len(n) <= width else n[:width - 3] + "..."
+
+    line = "=" * (width + 30)
+    print(f"\n{line}\n  SUMMARY - {len(results)} files scanned\n{line}")
+    print(f"  {'File':<{width}}  {'Verdict':<18}{'Score':>5}")
+    print(f"  {'-' * width}  {'-' * 18}{'-' * 5}")
+    for r, n in zip(rows, names):
+        verdict = "ERROR" if "error" in r else r["verdict"]
+        score = "-" if "error" in r else str(r["score"])
+        c = COLORS.get(verdict, "\033[91m") if use_color else ""
+        print(f"  {short(n):<{width}}  {c}{verdict:<18}{end}{score:>5}")
+
+    counts = {v: sum(1 for r in results if r.get("verdict") == v and "error" not in r)
+              for v in order}
+    errors = sum(1 for r in results if "error" in r)
+    print(f"  {'-' * width}  {'-' * 18}{'-' * 5}")
+    totals = (f"  {counts['LIKELY MALICIOUS']} likely malicious, "
+              f"{counts['SUSPICIOUS']} suspicious, {counts['NO RED FLAGS']} no red flags")
+    if errors:
+        totals += f", {errors} could not be read"
+    print(totals)
+    moved = sum(1 for r in results if "quarantined_to" in r)
+    if moved:
+        print(f"  {moved} file(s) moved to quarantine")
+    print(line, flush=True)
+
+
+def popup(title, msg):
+    """Non-blocking warning box on Windows (no-op elsewhere)."""
+    if os.name != "nt":
+        return
+    import ctypes
+    import threading
+    threading.Thread(
+        target=lambda: ctypes.windll.user32.MessageBoxW(0, msg, title, 0x30 | 0x40000 | 0x10000),
+        daemon=True).start()
+
+
 def quarantine(path, qdir):
     os.makedirs(qdir, exist_ok=True)
     dest = os.path.join(qdir, os.path.basename(path) + ".quarantined")
@@ -336,7 +390,16 @@ def handle(path, args):
     if not args.json:
         print_report(r, args.verbose)
         if "quarantined_to" in r:
-            print(f"  -> moved to {r['quarantined_to']}")
+            print(f"  -> moved to {r['quarantined_to']}", flush=True)
+    if args.popup and r.get("verdict") in ("SUSPICIOUS", "LIKELY MALICIOUS"):
+        top = sorted(r["findings"], key=lambda x: -x["weight"])[:3]
+        msg = (f"{os.path.basename(path)}\n\nVerdict: {r['verdict']}\n\n"
+               + "\n".join("- " + f["issue"] for f in top))
+        if "quarantined_to" in r:
+            msg += f"\n\nMoved to:\n{r['quarantined_to']}"
+        else:
+            msg += "\n\nDon't open it in Adobe Reader."
+        popup("PDF Scanner warning", msg)
     return r
 
 
@@ -354,6 +417,9 @@ def collect(targets):
 
 def watch(folder, args, interval=2.0):
     folder = os.path.expanduser(folder)
+    if args.pidfile:
+        with open(args.pidfile, "w") as f:
+            f.write(str(os.getpid()))
     print(f"Watching {folder} for new PDFs (Ctrl+C to stop)...", flush=True)
     known = {f: os.path.getsize(os.path.join(folder, f))
              for f in os.listdir(folder) if f.lower().endswith(".pdf")}
@@ -396,8 +462,13 @@ def main():
     ap.add_argument("--quarantine", metavar="DIR",
                     help="move suspicious/malicious files into DIR")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
+    ap.add_argument("--popup", action="store_true",
+                    help="show a Windows pop-up warning when a file is flagged")
+    ap.add_argument("--pidfile", help=argparse.SUPPRESS)
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
+    if os.name == "nt":
+        os.system("")  # turn on colour output in the Windows console
 
     if args.watch:
         watch(args.watch, args)
@@ -412,6 +483,8 @@ def main():
     if not results:
         print("No PDF files found.")
         return 3
+    if len(results) > 1 and not args.json:
+        print_summary(results)
     if any("error" in r for r in results):
         return 3
     worst = max(r["score"] for r in results)
